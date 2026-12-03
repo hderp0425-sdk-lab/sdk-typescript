@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { open, rename, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import type { paths } from "./schema.js";
 import { ProoflineError } from "./transport.js";
 
@@ -19,17 +22,14 @@ const versions: Record<string, readonly string[]> = {
   finding_validations: ["1", "2"],
 };
 
-function invalid(): never {
-  throw new ProoflineError(
-    200,
-    "urn:proofline:sdk:invalid-response",
-    "the export body or metadata is invalid",
-  );
+function invalid(detail = "the export body or metadata is invalid"): never {
+  throw new ProoflineError(200, "urn:proofline:sdk:invalid-response", detail);
 }
 
 // RFC4180 fields retain embedded newlines, commas and doubled quotes.
-function csv(text: string): Record<string, unknown>[] {
-  const records: string[][] = [];
+function* csvRecords(
+  text: string,
+): Generator<{ fields: string[]; end: number }, void> {
   let record: string[] = [];
   let field = "";
   let quoted = false;
@@ -50,9 +50,9 @@ function csv(text: string): Record<string, unknown>[] {
       field = "";
       closed = false;
       if (c !== ",") {
-        records.push(record);
-        record = [];
         if (c === "\r" && text[i + 1] === "\n") i += 1;
+        yield { fields: record, end: i + 1 };
+        record = [];
       }
     } else if (c === '"' && field === "" && !closed) quoted = true;
     else {
@@ -61,13 +61,22 @@ function csv(text: string): Record<string, unknown>[] {
     }
   }
   if (quoted) invalid();
-  if (field !== "" || record.length || closed) records.push([...record, field]);
-  const columns = records.shift();
-  if (!columns || new Set(columns).size !== columns.length) invalid();
-  return records.map((row) => {
-    if (row.length !== columns.length) invalid();
-    return Object.fromEntries(columns.map((name, i) => [name, row[i]]));
-  });
+  if (field !== "" || record.length || closed)
+    yield { fields: [...record, field], end: text.length };
+}
+
+function csv(text: string): Record<string, unknown>[] {
+  const records = csvRecords(text);
+  const header = records.next();
+  if (header.done) invalid();
+  const columns = header.value.fields;
+  if (new Set(columns).size !== columns.length) invalid();
+  const rows: Record<string, unknown>[] = [];
+  for (const { fields } of records) {
+    if (fields.length !== columns.length) invalid();
+    rows.push(Object.fromEntries(columns.map((name, i) => [name, fields[i]])));
+  }
+  return rows;
 }
 
 export function decodeExport(
@@ -112,4 +121,44 @@ export function decodeExport(
     settledUntil,
     nextCursor: headers.get("x-proofline-export-next-cursor"),
   };
+}
+
+export async function writeCsvExport(
+  destination: string,
+  pages: AsyncIterable<ExportPage>,
+): Promise<void> {
+  const target = resolve(destination);
+  const temporary = join(
+    dirname(target),
+    `.proofline-export-${randomUUID()}.tmp`,
+  );
+  const file = await open(temporary, "wx", 0o600);
+  try {
+    try {
+      let columns: string[] | undefined;
+      let needsLineBreak = false;
+      for await (const page of pages) {
+        const header = csvRecords(page.text).next();
+        if (header.done) invalid();
+        const { fields, end } = header.value;
+        if (
+          columns !== undefined &&
+          (columns.length !== fields.length ||
+            columns.some((name, index) => name !== fields[index]))
+        )
+          invalid("the export CSV columns changed between pages");
+        const chunk = columns === undefined ? page.text : page.text.slice(end);
+        columns ??= fields;
+        if (chunk.length === 0) continue;
+        await file.writeFile(needsLineBreak ? `\r\n${chunk}` : chunk);
+        needsLineBreak = !chunk.endsWith("\r") && !chunk.endsWith("\n");
+      }
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, target);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
