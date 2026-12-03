@@ -18,6 +18,7 @@ import {
   decodeExport,
   type ExportPage,
   type ExportParameters,
+  writeCsvExport,
 } from "./exports.js";
 
 export type { ExportPage, ExportParameters } from "./exports.js";
@@ -149,6 +150,28 @@ export class ProoflineClient extends Operations {
       yield page;
     }
     throw paginationLimit("the export continues past maxPages");
+  }
+
+  /** Writes one CSV file and replaces the destination only after every page succeeds. */
+  async writeExportCsv(
+    parameters: ExportParameters,
+    destination: string,
+    options: { maxPages?: number } = {},
+  ): Promise<void> {
+    const format = parameters.query.format ?? "csv";
+    if (format !== "csv")
+      throw new TypeError("writeExportCsv requires csv format");
+    await writeCsvExport(
+      destination,
+      this.iterExportPages(
+        {
+          ...parameters,
+          path: { ...parameters.path },
+          query: { ...parameters.query, format },
+        },
+        { ...options },
+      ),
+    );
   }
 
   /** Reads coverage reports from disk and uploads them in one request. */

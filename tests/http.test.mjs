@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
   cp,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -1876,6 +1877,131 @@ test("export pages follow cursors with the first call's filters, refusing cycles
       error.type === "urn:proofline:sdk:pagination-limit",
   );
   assert.equal(bounded.length, 2);
+});
+
+const csvExportParameters = {
+  path: { org_id: orgId, dataset: "reviews" },
+  query: { from: "2026-10-01T00:00:00Z", to: "2026-10-25T00:00:00Z" },
+};
+
+function csvPage(response, text, cursor) {
+  response.writeHead(200, {
+    "content-type": "text/csv",
+    "x-proofline-export-version": "1",
+    "x-proofline-export-settled-until": "2026-10-25T00:00:00Z",
+    ...(cursor ? { "x-proofline-export-next-cursor": cursor } : {}),
+  });
+  response.end(text);
+}
+
+test("writeExportCsv joins pages without repeating the header or changing CSV cells", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "proofline-export-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = join(root, "reviews.csv");
+  await writeFile(destination, "previous export\n");
+  const header = 'dataset_version,"review\r\nnote"\r\n';
+  const first = '1,"comma, quote "" and\r\nnewline"';
+  const last = '1,"last row"\r\n';
+  const lastRequest = Promise.withResolvers();
+  const { baseUrl, calls } = await server(t, (_request, response, calls) => {
+    if (calls.length === 1) csvPage(response, header + first, "empty-page");
+    else if (calls.length === 2) csvPage(response, header, "last-page");
+    else lastRequest.resolve(response);
+  });
+  const client = new ProoflineClient({ baseUrl, token });
+  const pending = client.writeExportCsv(csvExportParameters, destination);
+  const response = await Promise.race([
+    lastRequest.promise,
+    pending.then(() =>
+      assert.fail("the file was replaced before the last page"),
+    ),
+  ]);
+  try {
+    assert.equal(await readFile(destination, "utf8"), "previous export\n");
+  } finally {
+    csvPage(response, header + last);
+    await pending;
+  }
+  assert.equal(
+    await readFile(destination, "utf8"),
+    `${header}${first}\r\n${last}`,
+  );
+  assert.deepEqual(await readdir(root), ["reviews.csv"]);
+  assert.deepEqual(
+    calls.map(({ url }) => {
+      const query = new URL(url, baseUrl).searchParams;
+      return [query.get("format"), query.get("cursor")];
+    }),
+    [
+      ["csv", null],
+      ["csv", "empty-page"],
+      ["csv", "last-page"],
+    ],
+  );
+});
+
+test("writeExportCsv creates a header-only file for an empty export", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "proofline-export-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = join(root, "reviews.csv");
+  const header = "dataset_version,review_id";
+  const { baseUrl } = await server(t, (_request, response) =>
+    csvPage(response, header),
+  );
+  const client = new ProoflineClient({ baseUrl, token });
+  await client.writeExportCsv(csvExportParameters, destination);
+  assert.equal(await readFile(destination, "utf8"), header);
+});
+
+test("writeExportCsv preserves the destination when pagination fails", async (t) => {
+  const first = "dataset_version,review_id\r\n1,first\r\n";
+  const cases = [
+    {
+      name: "HTTP error on the second page",
+      next: (response) => json(response, 422, { detail: "page refused" }),
+      error: { status: 422 },
+    },
+    {
+      name: "columns changed on the second page",
+      next: (response) =>
+        csvPage(response, "review_id,dataset_version\r\nsecond,1\r\n"),
+      error: { type: "urn:proofline:sdk:invalid-response" },
+    },
+    {
+      name: "repeated cursor",
+      next: (response) => csvPage(response, first, "second-page"),
+      error: { type: "urn:proofline:sdk:invalid-pagination" },
+    },
+    {
+      name: "page limit reached",
+      next: () => assert.fail("the client requested a page beyond maxPages"),
+      options: { maxPages: 1 },
+      error: { type: "urn:proofline:sdk:pagination-limit" },
+    },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "proofline-export-test-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const destination = join(root, "reviews.csv");
+      await writeFile(destination, "previous export\n");
+      const { baseUrl } = await server(t, (_request, response, calls) => {
+        if (calls.length === 1) csvPage(response, first, "second-page");
+        else scenario.next(response);
+      });
+      const client = new ProoflineClient({ baseUrl, token });
+      await assert.rejects(
+        client.writeExportCsv(
+          csvExportParameters,
+          destination,
+          scenario.options,
+        ),
+        scenario.error,
+      );
+      assert.equal(await readFile(destination, "utf8"), "previous export\n");
+      assert.deepEqual(await readdir(root), ["reviews.csv"]);
+    });
+  }
 });
 
 test("export versions follow the dataset", async (t) => {
